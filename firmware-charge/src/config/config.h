@@ -73,4 +73,4 @@
 #define READ_INTERVAL_MS    1000
 
 // Number of ADC samples to average per reading (reduces noise).
-#define ADC_SAMPLES         20
+#define ADC_SAMPLES         100

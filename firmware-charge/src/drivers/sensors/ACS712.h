@@ -28,6 +28,14 @@ public:
     void begin();
 
     /**
+     * Auto-calibrate the zero-current offset.
+     * Call this ONCE at boot when you are CERTAIN no current is flowing
+     * (MOSFET OFF, no load). Reads N samples and stores the average as
+     * the true zero-point, overriding the theoretical Vcc/2 value.
+     */
+    void calibrateZeroPoint(uint16_t samples = 100);
+
+    /**
      * Read the current after averaging @p samples ADC conversions.
      * Positive → current flows INTO battery (charging).
      * Negative → current flows OUT of battery (discharging).
@@ -35,8 +43,15 @@ public:
      */
     float readCurrent(uint16_t samples = 20);
 
+    /**
+     * Continuous drift compensation.
+     * Call every sensor cycle when MOSFET is OFF (known zero current).
+     * Slowly nudges _zeroCurrentV to converge measured→0 using EMA.
+     */
+    void driftCompensate(float measuredCurrent);
+
 private:
     uint8_t _adcPin;
-    float   _sensitivity;   // V/A
-    float   _zeroCurrentV;  // Vcc / 2
+    float   _sensitivity;    // V/A
+    float   _zeroCurrentV;   // calibrated V at zero current
 };

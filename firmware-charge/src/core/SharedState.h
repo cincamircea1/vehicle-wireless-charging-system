@@ -34,6 +34,11 @@ struct SharedState {
     // ── Charge control ────────────────────────────────────────────────────
     ChargeFsmState chargeState[2];   // [0]=Batt1, [1]=Batt2
     bool mosfetOn[2];                // actual MOSFET state
+    bool prevMosfetOn[2];            // previous cycle (for OFF→ON transition detection)
+
+    // ── Coulomb counting ──────────────────────────────────────────────────
+    float coulombMah[2];             // accumulated mAh since charge started
+    float ocvSocPct[2];              // OCV-based SoC at charge start (baseline)
 
     // ── Parking status (from entrance/exit via ESP-NOW) ───────────────────
     // [0] = entrance spot (padId=0), [1] = exit spot (padId=1)

@@ -37,9 +37,6 @@ public:
     ACS712&        currentSensor1() { return _currentSensor1; }
     ACS712&        currentSensor2() { return _currentSensor2; }
 
-    // ── Helpers (used by tasks) ───────────────────────────────────────────
-    static float estimateSoC(float voltage);
-
 private:
     // ── Battery 1 Hardware ────────────────────────────────────────────────
     MosfetSwitch  _mosfet1{BATT1_MOSFET_CTRL_PIN};

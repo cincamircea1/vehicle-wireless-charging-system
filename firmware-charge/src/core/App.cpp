@@ -13,6 +13,53 @@ App           g_app;
 #define CHARGE_OVER_VOLTAGE     4.25f   // V — fault threshold
 #define CHARGE_OVER_CURRENT     3.00f   // A — fault threshold
 #define ESPNOW_WATCHDOG_MS      10000   // ms — peer comm timeout
+#define CURRENT_DEADBAND_A      0.15f   // A  — clamp idle current below this to 0
+#define VOLTAGE_EMA_ALPHA       0.15f   // EMA smoothing for voltage (0–1, lower = smoother)
+
+// ── OCV → SoC lookup table (21 points, 5% steps) ────────────────────────────
+// Based on typical Li-Ion 18650 discharge curve at 25°C.
+// Index i → i×5 % SoC.  Values in millivolts.
+static const uint16_t SOC_CURVE_MV[] PROGMEM = {
+    3000,  //  0% (cutoff)
+    3400,  //  5%
+    3500,  // 10%
+    3570,  // 15%
+    3620,  // 20%
+    3660,  // 25%
+    3700,  // 30%
+    3730,  // 35%
+    3760,  // 40%
+    3790,  // 45%
+    3820,  // 50%
+    3850,  // 55%
+    3880,  // 60%
+    3920,  // 65%
+    3960,  // 70%
+    4010,  // 75%
+    4060,  // 80%
+    4130,  // 85%
+    4200,  // 90%
+    4200,  // 95% (flat — CV phase)
+    4200   // 100%
+};
+static const uint8_t SOC_STEPS = sizeof(SOC_CURVE_MV) / sizeof(SOC_CURVE_MV[0]);
+
+/// OCV voltage → State-of-Charge via lookup table with linear interpolation.
+static float ocvToSoC(float voltage_V) {
+    uint16_t mv = static_cast<uint16_t>(voltage_V * 1000.0f);
+    if (mv <= SOC_CURVE_MV[0])             return 0.0f;
+    if (mv >= SOC_CURVE_MV[SOC_STEPS - 1]) return 100.0f;
+
+    for (uint8_t i = 1; i < SOC_STEPS; i++) {
+        if (mv <= SOC_CURVE_MV[i]) {
+            float low  = static_cast<float>(SOC_CURVE_MV[i - 1]);
+            float high = static_cast<float>(SOC_CURVE_MV[i]);
+            float frac = (static_cast<float>(mv) - low) / (high - low);
+            return static_cast<float>(i - 1) * 5.0f + frac * 5.0f;
+        }
+    }
+    return 100.0f;
+}
 
 // ============================================================================
 //  App::begin — one-time hardware + shared state init
@@ -62,6 +109,13 @@ void App::begin() {
     _voltageSensor2.begin();
     _currentSensor2.begin();
 
+    // ── Auto-calibrate ACS712 zero-point ─────────────────────────────────
+    // MOSFETs are OFF → guaranteed zero current.  Sample 100× to get
+    // the true Vcc/2 offset for each sensor.
+    Serial.println(F("[Charge] Calibrating ACS712 zero-point (MOSFETs OFF)..."));
+    _currentSensor1.calibrateZeroPoint(100);
+    _currentSensor2.calibrateZeroPoint(100);
+
     Serial.println(F("[Charge] MOSFETs OFF — waiting for ESP-NOW pad status."));
     Serial.println();
 
@@ -80,6 +134,9 @@ void App::sensorTaskFn(void* pvParams) {
 
     Serial.println(F("[sensorTask] Started on Core 0"));
 
+    // Discard first 2 readings — ADC needs time to settle after WiFi init
+    uint8_t startupSkip = 2;
+
     for (;;) {
         // ── Read Battery 1 ────────────────────────────────────────────────
         float v1 = g_app.voltageSensor1().readVoltage(ADC_SAMPLES);
@@ -91,15 +148,85 @@ void App::sensorTaskFn(void* pvParams) {
 
         // ── Update shared state ───────────────────────────────────────────
         if (g_state.take(200)) {
-            g_state.batteryData[0].batteryVoltageV  = v1;
-            g_state.batteryData[0].chargeCurrentA   = i1;
-            g_state.batteryData[0].chargePowerW     = v1 * i1;
-            g_state.batteryData[0].stateOfChargePct = App::estimateSoC(v1);
+            // Skip first 2 cycles — ADC still settling after WiFi/ESP-NOW init
+            if (startupSkip > 0) {
+                startupSkip--;
+                g_state.give();
+                vTaskDelayUntil(&lastWakeTime, period);
+                continue;
+            }
+            // Voltage: clamp readings below 1.0V to 0 (floating/disconnected pin
+            // produces ~0.7V noise; a real Li-Ion battery is never below ~2.8V)
+            float v1c = (v1 < 1.0f) ? 0.0f : v1;
+            float v2c = (v2 < 1.0f) ? 0.0f : v2;
 
-            g_state.batteryData[1].batteryVoltageV  = v2;
-            g_state.batteryData[1].chargeCurrentA   = i2;
-            g_state.batteryData[1].chargePowerW     = v2 * i2;
-            g_state.batteryData[1].stateOfChargePct = App::estimateSoC(v2);
+            // ── Voltage EMA filter — smooths ADC noise ─────────────────
+            static float v1Ema = 0.0f, v2Ema = 0.0f;
+            static bool  vEmaInit = false;
+            if (!vEmaInit) { v1Ema = v1c; v2Ema = v2c; vEmaInit = true; }
+            else {
+                v1Ema = VOLTAGE_EMA_ALPHA * v1c + (1.0f - VOLTAGE_EMA_ALPHA) * v1Ema;
+                v2Ema = VOLTAGE_EMA_ALPHA * v2c + (1.0f - VOLTAGE_EMA_ALPHA) * v2Ema;
+            }
+
+            // Continuous ACS712 zero-drift compensation when MOSFET is OFF
+            if (!g_state.mosfetOn[0]) g_app.currentSensor1().driftCompensate(i1);
+            if (!g_state.mosfetOn[1]) g_app.currentSensor2().driftCompensate(i2);
+
+            // ── Current deadband: clamp idle noise to exactly 0 ─────────
+            float i1d = i1;
+            float i2d = i2;
+            if (!g_state.mosfetOn[0] && i1d > -CURRENT_DEADBAND_A && i1d < CURRENT_DEADBAND_A) i1d = 0.0f;
+            if (!g_state.mosfetOn[1] && i2d > -CURRENT_DEADBAND_A && i2d < CURRENT_DEADBAND_A) i2d = 0.0f;
+
+            // ── Coulomb counting & SoC per battery ─────────────────────
+            const float dtHours = READ_INTERVAL_MS / 3600000.0f;  // 1s → hours
+
+            for (int b = 0; b < 2; b++) {
+                float volt = (b == 0) ? v1Ema : v2Ema;
+                float curr = (b == 0) ? i1   : i2;   // raw current for coulomb counting
+
+                if (volt < 1.0f) {
+                    // No battery — reset coulomb accumulator
+                    g_state.coulombMah[b] = 0.0f;
+                    g_state.ocvSocPct[b]  = 0.0f;
+                    g_state.batteryData[b].stateOfChargePct = 0.0f;
+                } else if (g_state.mosfetOn[b]) {
+                    // ══ CHARGING — integrate current (coulomb counting) ══
+                    float mAhThisCycle = curr * 1000.0f * dtHours;
+                    g_state.coulombMah[b] += mAhThisCycle;
+
+                    // Detect MOSFET OFF→ON transition: capture OCV baseline
+                    if (!g_state.prevMosfetOn[b]) {
+                        g_state.ocvSocPct[b]  = ocvToSoC(volt);
+                        g_state.coulombMah[b] = 0.0f;
+                        Serial.printf("[Coulomb] Batt%d charge start — OCV-SoC %.1f%% (%.3fV)\n",
+                                      b + 1, g_state.ocvSocPct[b], volt);
+                    }
+
+                    float soc = g_state.ocvSocPct[b]
+                              + (g_state.coulombMah[b] / BATTERY_CAPACITY_MAH) * 100.0f;
+                    if (soc < 0.0f) soc = 0.0f;
+                    if (soc > 100.0f) soc = 100.0f;
+                    g_state.batteryData[b].stateOfChargePct = soc;
+                } else {
+                    // ══ IDLE — use OCV lookup (battery at rest) ══
+                    float ocvSoc = ocvToSoC(volt);
+                    g_state.batteryData[b].stateOfChargePct = ocvSoc;
+                    g_state.ocvSocPct[b] = ocvSoc;  // keep baseline current
+                }
+
+                // Track previous MOSFET state for transition detection
+                g_state.prevMosfetOn[b] = g_state.mosfetOn[b];
+            }
+
+            g_state.batteryData[0].batteryVoltageV  = v1Ema;
+            g_state.batteryData[0].chargeCurrentA   = i1d;
+            g_state.batteryData[0].chargePowerW     = v1Ema * i1d;
+
+            g_state.batteryData[1].batteryVoltageV  = v2Ema;
+            g_state.batteryData[1].chargeCurrentA   = i2d;
+            g_state.batteryData[1].chargePowerW     = v2Ema * i2d;
 
             g_state.give();
         }
@@ -194,6 +321,15 @@ void App::chargeCtrlTaskFn(void* pvParams) {
                     nextState = ChargeFsmState::CHARGE_IDLE;
                 }
                 break;
+            }
+
+            // ── Battery-removed detection (safety net) ────────────────────
+            // A real Li-Ion is never below ~2.8V.  If voltage drops under
+            // 2.0V the battery was physically unplugged — force IDLE so the
+            // MOSFET doesn't drive into an open circuit.
+            if (voltage < 2.0f && nextState != ChargeFsmState::CHARGE_IDLE
+                && nextState != ChargeFsmState::CHARGE_FAULT) {
+                nextState = ChargeFsmState::CHARGE_IDLE;
             }
 
             // ── Additional safety: comm lost forces IDLE ──────────────────
@@ -342,11 +478,4 @@ void App::displayTaskFn(void* pvParams) {
 //  Helpers
 // ============================================================================
 
-float App::estimateSoC(float voltage) {
-    if (voltage >= BATTERY_FULL_VOLTAGE)    return 100.0f;
-    if (voltage <= BATTERY_CUTOFF_VOLTAGE)  return 0.0f;
-
-    return (voltage - BATTERY_CUTOFF_VOLTAGE)
-         / (BATTERY_FULL_VOLTAGE - BATTERY_CUTOFF_VOLTAGE)
-         * 100.0f;
-}
+// Removed — use ocvToSoC() lookup table instead (see top of file).

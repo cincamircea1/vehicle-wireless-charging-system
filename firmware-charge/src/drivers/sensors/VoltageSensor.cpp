@@ -9,6 +9,13 @@ void VoltageSensor::begin() {
     // analogRead() / analogReadMilliVolts() use ADC1 with 11dB attenuation
     // (≈ 0 – 3.3 V range) by default on ESP32 Arduino core.
     pinMode(_adcPin, INPUT);
+
+    // Warm up the ADC — the first few readings on ESP32 can be inaccurate.
+    // Discard 5 dummy reads so the ADC settles before real measurements.
+    for (int i = 0; i < 5; ++i) {
+        analogReadMilliVolts(_adcPin);
+        delay(5);
+    }
 }
 
 float VoltageSensor::readVoltage(uint16_t samples) {
