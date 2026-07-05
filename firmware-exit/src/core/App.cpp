@@ -1,131 +1,341 @@
 #include "App.h"
 
+// ============================================================================
+//  Global instances (declared extern in headers)
+// ============================================================================
+SharedState   g_state;
+ESPNOWManager g_espnow;
+App           g_app;
+
+// ============================================================================
+//  App::begin — one-time hardware + shared state initialisation
+// ============================================================================
 void App::begin() {
     Serial.begin(115200);
-    Serial.println("[Exit-Gate] Booting exit barrier controller...");
+    delay(300);
+    Serial.println();
+    Serial.println(F("[Exit] Booting exit barrier controller (FreeRTOS)..."));
 
+    // ── Create mutex for shared state ────────────────────────────────────
+    g_state.mutex = xSemaphoreCreateMutex();
+    if (!g_state.mutex) {
+        Serial.println(F("[Exit] FATAL: Could not create mutex!"));
+        return;
+    }
+
+    // ── Initialise shared state defaults ──────────────────────────────────
+    g_state.barrierDistanceCm  = 0.0f;
+    g_state.parkDistanceCm     = 0.0f;
+    g_state.gateState          = GateFsmState::GATE_IDLE;
+    g_state.gateStepCount      = 0;
+    g_state.gatePhaseStartMs   = millis();
+    g_state.clearStartMs       = 0;
+    g_state.gateDeenergized    = false;
+    g_state.padPosition        = 0;
+    g_state.padFullyDown       = false;
+    g_state.carPresent         = false;
+    g_state.padDeenergized     = true;
+    g_state.carCount           = 0;
+    g_state.carCountChanged    = false;
+    g_state.espnowEntranceOnline = false;
+    g_state.espnowChargeOnline  = false;
+    g_state.lastStatusSentMs   = 0;
+
+    // ── Initialise hardware ──────────────────────────────────────────────
     _stepper.begin();
-    _stepper.deenergize();          // gate starts closed, coils off
+    _stepper.deenergize();
     _hcsr04.begin();
 
     _padStepper.begin();
-    _padStepper.deenergize();       // pad starts up, coils off
+    _padStepper.deenergize();
     _parkSensor.begin();
 
-    _idleDeenergized  = true;
-    _parkDeenergized  = true;
-    _parkStepPos      = 0;
-    _phaseStartMs     = millis();
-    _lastReadMs       = millis();
+    g_state.gateDeenergized = true;
+    g_state.padDeenergized  = true;
 
-    Serial.println("[Exit-Gate] IDLE — waiting for vehicle...");
-    Serial.println("[Park-2]  Pad up — monitoring spot #2...");
+    Serial.println(F("[Exit] Hardware initialised."));
+    Serial.println(F("[Exit] Gate IDLE — Pad UP — Waiting..."));
+
+    // ── Initialise ESP-NOW ───────────────────────────────────────────────
+    if (!g_espnow.begin()) {
+        Serial.println(F("[Exit] WARNING: ESP-NOW init failed — will retry in espnowTask"));
+    }
 }
 
-void App::run() {
-    const uint32_t now = millis();
+// ============================================================================
+//  sensorTaskFn — poll ultrasonic sensors every 200ms
+// ============================================================================
+void App::sensorTaskFn(void* pvParams) {
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(200);
 
-    // ── HC-SR04 distance measurement (every 1000 ms) ──────────────────────
-    if (now - _lastReadMs >= 1000) {
-        _lastReadMs = now;
-        const float dist = _hcsr04.measureCm();
-        if (dist > 0.0f) {
-            Serial.printf("[Barrier-SR04] Distance: %.1f cm\n", dist);
-        } else {
-            Serial.println("[Barrier-SR04] Out of range");
-        }
+    Serial.println(F("[sensorTask] Started on Core 0"));
 
-        // ── IDLE: check if a vehicle is close enough to open the gate ─────
-        if (_gateState == GateState::IDLE && dist > 0.0f && dist < GATE_TRIGGER_CM) {
-            Serial.printf("[Exit-Gate] Vehicle detected at %.1f cm — OPENING!\n", dist);
-            _gateState    = GateState::OPENING;
-            _stepCount    = 0;
-            _phaseStartMs = now;
-            _clearStartMs = 0;
-        }
+    for (;;) {
+        float dist     = g_app.hcsr04().measureCm();
+        float parkDist = g_app.parkSensor().measureCm();
 
-        // ── OPEN: track when the path becomes clear ───────────────────────
-        if (_gateState == GateState::OPEN) {
-            const bool objectPresent = (dist > 0.0f && dist < GATE_TRIGGER_CM);
-            if (objectPresent) {
-                _clearStartMs = 0;   // reset — car still in the way
-            } else if (_clearStartMs == 0) {
-                _clearStartMs = now; // path just became clear, start timer
-                Serial.println("[Exit-Gate] Path clear — counting down to close...");
+        if (g_state.take(100)) {
+            g_state.barrierDistanceCm = dist;
+            g_state.parkDistanceCm    = parkDist;
+            // Determine car presence from parking sensor (with hysteresis)
+            // Require 3 consecutive consistent readings to change state,
+            // preventing oscillation when distance hovers near the threshold.
+            static uint8_t parkDebounce = 0;
+            const bool parkInRange = (parkDist > 0.0f && parkDist < PARK_TRIGGER_CM);
+            const bool prevCarPresent = g_state.carPresent;
+
+            if (prevCarPresent) {
+                if (!parkInRange) {
+                    parkDebounce++;
+                    if (parkDebounce >= 3) {
+                        g_state.carPresent = false;
+                        parkDebounce = 0;
+                        Serial.println("[Park#2] Car LEFT — confirmed after debounce");
+                    }
+                } else {
+                    parkDebounce = 0;
+                }
+            } else {
+                if (parkInRange) {
+                    parkDebounce++;
+                    if (parkDebounce >= 3) {
+                        g_state.carPresent = true;
+                        parkDebounce = 0;
+                        Serial.println("[Park#2] Car DETECTED — confirmed after debounce");
+                    }
+                } else {
+                    parkDebounce = 0;
+                }
             }
+
+            // Gate trigger detection (in IDLE, with debounce)
+            static uint8_t gateDebounce = 0;
+            const bool inRange = (dist > 0.0f && dist < GATE_TRIGGER_CM);
+
+            if (g_state.gateState == GateFsmState::GATE_IDLE) {
+                if (inRange) {
+                    gateDebounce++;
+                    if (gateDebounce >= 3) {
+                        gateDebounce = 0;
+                        Serial.printf("[Exit-Gate] Vehicle at %.1f cm confirmed — OPENING!\n", dist);
+                        g_state.gateState        = GateFsmState::GATE_OPENING;
+                        g_state.gateStepCount    = 0;
+                        g_state.gatePhaseStartMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                        g_state.clearStartMs     = 0;
+                        g_state.gateDeenergized  = false;
+                    }
+                } else {
+                    gateDebounce = 0;
+                }
+            } else {
+                gateDebounce = 0;
+            }
+
+            // In OPEN state: track path-clear timer
+            if (g_state.gateState == GateFsmState::GATE_OPEN) {
+                bool objectPresent = (dist > 0.0f && dist < GATE_TRIGGER_CM);
+                uint32_t nowMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                if (objectPresent) {
+                    g_state.clearStartMs = 0;
+                } else if (g_state.clearStartMs == 0) {
+                    g_state.clearStartMs = nowMs;
+                    Serial.println("[Exit-Gate] Path clear — counting down to close...");
+                }
+            }
+
+            g_state.give();
         }
 
-        // ── Parking sensor: track car presence ──────────────────────────
-        const float parkDist = _parkSensor.measureCm();
-        _parkCarPresent = (parkDist > 0.0f && parkDist < PARK_TRIGGER_CM);
-        if (parkDist > 0.0f) {
-            Serial.printf("[Park-2-SR04] Distance: %.1f cm  pos: %u/%u\n",
-                          parkDist, _parkStepPos, PAD_STEPS_TRAVEL);
-        } else {
-            Serial.println("[Park-2-SR04] Out of range");
+        vTaskDelayUntil(&lastWakeTime, period);
+    }
+}
+
+// ============================================================================
+//  gateTaskFn — non-blocking gate barrier state machine
+// ============================================================================
+void App::gateTaskFn(void* pvParams) {
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    const TickType_t stepPeriod = pdMS_TO_TICKS(STEPPER_STEP_DELAY_MS);
+
+    Serial.println(F("[gateTask] Started on Core 0"));
+
+    for (;;) {
+        GateFsmState currentState;
+        uint16_t stepCount;
+        uint32_t clearStartMs;
+
+        if (!g_state.take(100)) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        currentState = g_state.gateState;
+        stepCount    = g_state.gateStepCount;
+        clearStartMs = g_state.clearStartMs;
+        g_state.give();
+
+        switch (currentState) {
+        case GateFsmState::GATE_IDLE:
+            xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(50));
+            break;
+
+        case GateFsmState::GATE_OPENING:
+            if (stepCount < GATE_STEPS_90) {
+                g_app.stepper().step(Direction::CW);
+                if (g_state.take(100)) { g_state.gateStepCount++; g_state.give(); }
+                xTaskDelayUntil(&lastWakeTime, stepPeriod);
+            } else {
+                g_app.stepper().deenergize();
+                Serial.println("[Exit-Gate] OPEN — waiting for car to pass...");
+                if (g_state.take(200)) {
+                    g_state.gateState       = GateFsmState::GATE_OPEN;
+                    g_state.gateDeenergized = true;
+                    g_state.give();
+                }
+                xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(100));
+            }
+            break;
+
+        case GateFsmState::GATE_OPEN: {
+            uint32_t nowMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            if (clearStartMs != 0 && (nowMs - clearStartMs) >= GATE_OPEN_MS) {
+                Serial.println("[Exit-Gate] CLOSING...");
+                if (g_state.take(200)) {
+                    g_state.gateState       = GateFsmState::GATE_CLOSING;
+                    g_state.gateStepCount   = 0;
+                    g_state.gateDeenergized = false;
+                    g_state.give();
+                }
+            }
+            xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(50));
+            break;
+        }
+
+        case GateFsmState::GATE_CLOSING:
+            if (stepCount < GATE_STEPS_90) {
+                g_app.stepper().step(Direction::CCW);
+                if (g_state.take(100)) { g_state.gateStepCount++; g_state.give(); }
+                xTaskDelayUntil(&lastWakeTime, stepPeriod);
+            } else {
+                g_app.stepper().deenergize();
+                if (g_state.take(200)) {
+                    // Safety: don't go below zero — gate shouldn't open if parking is empty
+                    if (g_state.carCount > 0) {
+                        g_state.carCount--;
+                        g_state.carCountChanged = true;
+                        Serial.printf("[Exit-Gate] Car exited — count now: %d\n", g_state.carCount);
+                    } else {
+                        Serial.printf("[Exit-Gate] Gate closed but count already 0 — no decrement.\n");
+                    }
+                    g_state.gateState       = GateFsmState::GATE_IDLE;
+                    g_state.gateDeenergized = true;
+                    g_state.give();
+                }
+                xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(100));
+            }
+            break;
         }
     }
+}
 
-    switch (_gateState) {
-    // ──────────────────────────────────────────────────────────────────────
-    case GateState::IDLE:
-        // Nothing to do — sensor polling above handles detection.
-        break;
+// ============================================================================
+//  padTaskFn — non-blocking charging pad lift control
+// ============================================================================
+void App::padTaskFn(void* pvParams) {
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    const TickType_t stepPeriod = pdMS_TO_TICKS(STEPPER_STEP_DELAY_MS);
 
-    // ──────────────────────────────────────────────────────────────────────
-    case GateState::OPENING:
-        if (_stepCount < GATE_STEPS_90) {
-            _stepper.step(Direction::CW);    // raise barrier
-            ++_stepCount;
-            delay(STEPPER_STEP_DELAY_MS);
+    Serial.println(F("[padTask] Started on Core 0"));
+
+    for (;;) {
+        bool carPresent;
+        uint16_t position;
+        bool deenergized;
+
+        if (!g_state.take(100)) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        carPresent  = g_state.carPresent;
+        position    = g_state.padPosition;
+        deenergized = g_state.padDeenergized;
+        g_state.give();
+
+        if (carPresent && position < PAD_STEPS_TRAVEL) {
+            g_app.padStepper().step(Direction::CCW);
+            if (g_state.take(100)) {
+                g_state.padPosition++;
+                g_state.padDeenergized = false;
+                if (g_state.padPosition >= PAD_STEPS_TRAVEL) {
+                    g_state.padFullyDown = true;
+                    Serial.printf("[Pad#2] FULLY DOWN at position %u\n", g_state.padPosition);
+                }
+                g_state.give();
+            }
+            xTaskDelayUntil(&lastWakeTime, stepPeriod);
+        } else if (!carPresent && position > 0) {
+            g_app.padStepper().step(Direction::CW);
+            if (g_state.take(100)) {
+                g_state.padPosition--;
+                g_state.padDeenergized = false;
+                g_state.padFullyDown   = false;
+                g_state.give();
+            }
+            xTaskDelayUntil(&lastWakeTime, stepPeriod);
+        } else if (!deenergized) {
+            g_app.padStepper().deenergize();
+            if (g_state.take(100)) { g_state.padDeenergized = true; g_state.give(); }
+            xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(100));
         } else {
-            _stepper.deenergize();
-            Serial.println("[Exit-Gate] OPEN — waiting for car to pass...");
-            _gateState    = GateState::OPEN;
-            _phaseStartMs = now;
+            xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(50));
         }
-        break;
+    }
+}
 
-    // ──────────────────────────────────────────────────────────────────────
-    case GateState::OPEN:
-        // Close only after the path has been clear for GATE_OPEN_MS ms
-        if (_clearStartMs != 0 && now - _clearStartMs >= GATE_OPEN_MS) {
-            Serial.println("[Exit-Gate] CLOSING...");
-            _gateState    = GateState::CLOSING;
-            _stepCount    = 0;
-            _phaseStartMs = now;
-        }
-        break;
+// ============================================================================
+//  espnowTaskFn — ESP-NOW communication handler
+// ============================================================================
+void App::espnowTaskFn(void* pvParams) {
+    Serial.println(F("[espnowTask] Started on Core 1"));
 
-    // ──────────────────────────────────────────────────────────────────────
-    case GateState::CLOSING:
-        if (_stepCount < GATE_STEPS_90) {
-            _stepper.step(Direction::CCW);   // lower barrier
-            ++_stepCount;
-            delay(STEPPER_STEP_DELAY_MS);
-        } else {
-            _stepper.deenergize();
-            Serial.println("[Exit-Gate] IDLE — waiting for vehicle...");
-            _gateState        = GateState::IDLE;
-            _idleDeenergized  = true;
-        }
-        break;
+    while (!g_espnow.begin()) {
+        Serial.println(F("[espnowTask] ESP-NOW init retry in 2s..."));
+        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 
-    // ── Parking Pad #2: follow the sensor ─────────────────────────────────
-    // Car present → step down.  Car gone → step back up by same amount.
-    if (_parkCarPresent && _parkStepPos < PAD_STEPS_TRAVEL) {
-        _padStepper.step(Direction::CCW);  // lower pad (CCW = down)
-        ++_parkStepPos;
-        _parkDeenergized = false;
-        delay(STEPPER_STEP_DELAY_MS);
-    } else if (!_parkCarPresent && _parkStepPos > 0) {
-        _padStepper.step(Direction::CW);   // lift pad (CW = up)
-        --_parkStepPos;
-        _parkDeenergized = false;
-        delay(STEPPER_STEP_DELAY_MS);
-    } else if (!_parkDeenergized) {
-        _padStepper.deenergize();          // idle at endpoint
-        _parkDeenergized = true;
+    TickType_t lastStatusWakeTime = xTaskGetTickCount();
+    const TickType_t statusPeriod = pdMS_TO_TICKS(500);
+
+    for (;;) {
+        int processed = g_espnow.processReceivedMessages();
+        if (processed > 0) vTaskDelay(pdMS_TO_TICKS(10));
+
+        // ── Check if car count changed (car just passed gate) ─────────────
+        bool sendCarPassed = false;
+        int16_t currentCount = 0;
+        if (g_state.take(100)) {
+            sendCarPassed = g_state.carCountChanged;
+            currentCount  = g_state.carCount;
+            if (sendCarPassed) g_state.carCountChanged = false;
+            g_state.give();
+        }
+
+        if (sendCarPassed) {
+            g_espnow.sendCarPassed(CarDirection::DIR_OUT, currentCount);
+        }
+
+        // ── Periodic status report to charge ──────────────────────────────
+        if (xTaskGetTickCount() - lastStatusWakeTime >= statusPeriod) {
+            lastStatusWakeTime = xTaskGetTickCount();
+
+            StatusPayload status;
+            if (g_state.take(100)) {
+                status.padId        = 1;  // exit = padId 1
+                status.carPresent   = g_state.carPresent ? 1 : 0;
+                status.padPosition  = g_state.padPosition;
+                status.padFullyDown = g_state.padFullyDown ? 1 : 0;
+                status.carCount     = g_state.carCount;
+                g_state.lastStatusSentMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                g_state.give();
+            }
+
+            g_espnow.sendStatus(status);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }

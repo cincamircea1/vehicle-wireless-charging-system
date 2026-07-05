@@ -4,36 +4,46 @@
 #include "../config/config.h"
 #include "../drivers/stepper/StepperMotor.h"
 #include "../drivers/sensors/HCSR04.h"
+#include "../drivers/communication/ESPNOWManager.h"
+#include "SharedState.h"
 
-enum class GateState : uint8_t {
-    IDLE     = 0,   // Gate closed, monitoring for vehicles
-    OPENING  = 1,   // Moving gate up (CCW), 90°
-    OPEN     = 2,   // Gate fully open, waiting for car to pass
-    CLOSING  = 3,   // Moving gate down (CW), 90°
-};
+// ============================================================================
+//  App — firmware-exit application (FreeRTOS-based)
+//
+//  Task architecture:
+//    sensorTask   (Core 0, 200ms):  Poll both HC-SR04 sensors
+//    gateTask     (Core 0, 2ms):    Gate barrier FSM, non-blocking stepper
+//    padTask      (Core 0, 2ms):    Charging pad lift, non-blocking stepper
+//    espnowTask   (Core 1, event):  ESP-NOW send/receive
+// ============================================================================
 
 class App {
 public:
     void begin();
-    void run();
+
+    // ── FreeRTOS task entry points ───────────────────────────────────────
+    static void sensorTaskFn(void* pvParams);
+    static void gateTaskFn(void* pvParams);
+    static void padTaskFn(void* pvParams);
+    static void espnowTaskFn(void* pvParams);
+
+    // ── Hardware accessors ────────────────────────────────────────────────
+    StepperMotor& stepper()    { return _stepper; }
+    HCSR04&       hcsr04()     { return _hcsr04; }
+    StepperMotor& padStepper() { return _padStepper; }
+    HCSR04&       parkSensor() { return _parkSensor; }
 
 private:
     // ── Barrier hardware ─────────────────────────────────────────────────
     StepperMotor _stepper{STEPPER1_IN1, STEPPER1_IN2, STEPPER1_IN3, STEPPER1_IN4};
     HCSR04       _hcsr04{HCSR04_1_TRIG, HCSR04_1_ECHO};
 
-    GateState    _gateState        = GateState::IDLE;
-    uint32_t     _phaseStartMs     = 0;
-    uint32_t     _lastReadMs       = 0;
-    uint32_t     _clearStartMs     = 0;   // when the path became clear of objects
-    uint16_t     _stepCount        = 0;   // steps taken in current OPENING/CLOSING phase
-    bool         _idleDeenergized  = false;
-
     // ── Parking spot #2 hardware ─────────────────────────────────────────
     StepperMotor _padStepper{STEPPER2_IN1, STEPPER2_IN2, STEPPER2_IN3, STEPPER2_IN4};
     HCSR04       _parkSensor{HCSR04_2_TRIG, HCSR04_2_ECHO};
-
-    uint16_t     _parkStepPos      = 0;    // 0 = fully up, PAD_STEPS_TRAVEL = fully down
-    bool         _parkCarPresent   = false; // last known car presence
-    bool         _parkDeenergized  = true;
 };
+
+// ── Global instances (defined in App.cpp) ────────────────────────────────────
+extern App           g_app;
+extern SharedState   g_state;
+extern ESPNOWManager g_espnow;

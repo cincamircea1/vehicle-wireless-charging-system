@@ -45,4 +45,4 @@
 #define PARK_TRIGGER_CM      10.0f
 
 // 28BYJ-48 half-step: 4096 steps/rev → 2048 steps = 180° (pad full travel).
-#define PAD_STEPS_TRAVEL      2048
+#define PAD_STEPS_TRAVEL      8000
