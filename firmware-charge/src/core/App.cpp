@@ -1,11 +1,12 @@
 #include "App.h"
+#include <ArduinoJson.h>
 
 // ============================================================================
 //  Global instances
 // ============================================================================
-SharedState   g_state;
-ESPNOWManager g_espnow;
-App           g_app;
+SharedState      g_state;
+WifiMqttManager  g_wifiMqtt;
+App              g_app;
 
 // ── Charge control constants ────────────────────────────────────────────────
 #define CHARGE_FULL_VOLTAGE     4.18f   // V — terminate charging
@@ -13,8 +14,13 @@ App           g_app;
 #define CHARGE_OVER_VOLTAGE     4.25f   // V — fault threshold
 #define CHARGE_OVER_CURRENT     3.00f   // A — fault threshold
 #define ESPNOW_WATCHDOG_MS      10000   // ms — peer comm timeout
-#define CURRENT_DEADBAND_A      0.15f   // A  — clamp idle current below this to 0
+#define CURRENT_DEADBAND_A      0.25f   // A  — clamp idle current below this to 0
 #define VOLTAGE_EMA_ALPHA       0.15f   // EMA smoothing for voltage (0–1, lower = smoother)
+#define CURRENT_EMA_ALPHA       0.30f   // EMA smoothing for current (0–1, lower = smoother)
+#define CURRENT_SCALE_FACTOR    1.0f    // 1.0 = real reading; tune if needed
+#define DHT_READ_INTERVAL_MS    5000    // read DHT22 every 5 seconds
+#define ENV_TEMP_MAX_C          60.0f   // °C — emergency stop above this
+#define ENV_HUMIDITY_MAX_PCT    90.0f   // %  — emergency stop above this
 
 // ── OCV → SoC lookup table (21 points, 5% steps) ────────────────────────────
 // Based on typical Li-Ion 18650 discharge curve at 25°C.
@@ -116,13 +122,12 @@ void App::begin() {
     _currentSensor1.calibrateZeroPoint(100);
     _currentSensor2.calibrateZeroPoint(100);
 
-    Serial.println(F("[Charge] MOSFETs OFF — waiting for ESP-NOW pad status."));
-    Serial.println();
+    // ── Init DHT22 ─────────────────────────────────────────────────────
+    _dhtSensor.begin();
+    Serial.println(F("[Charge] DHT22 environment sensor initialised (GPIO4)."));
 
-    // ── Init ESP-NOW (receive only; no send needed from charge initially) ─
-    if (!g_espnow.begin()) {
-        Serial.println(F("[Charge] WARNING: ESP-NOW init failed — will retry in espnowTask"));
-    }
+    Serial.println(F("[Charge] MOSFETs OFF — waiting for MQTT pad status."));
+    Serial.println();
 }
 
 // ============================================================================
@@ -146,6 +151,31 @@ void App::sensorTaskFn(void* pvParams) {
         float v2 = g_app.voltageSensor2().readVoltage(ADC_SAMPLES);
         float i2 = g_app.currentSensor2().readCurrent(ADC_SAMPLES);
 
+        // ── Read DHT22 (rate-limited — only actually reads every 5s) ────
+        {
+            static uint32_t lastDhtMs = 0;
+            static uint8_t  dhtFailCount = 0;
+            uint32_t nowMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            if (nowMs - lastDhtMs >= DHT_READ_INTERVAL_MS) {
+                lastDhtMs = nowMs;
+                float t, h;
+                if (g_app.dhtSensor().read(t, h)) {
+                    if (g_state.take(50)) {
+                        g_state.envTemperature = t;
+                        g_state.envHumidity    = h;
+                        g_state.give();
+                    }
+                    dhtFailCount = 0;  // reset on success
+                } else {
+                    dhtFailCount++;
+                    if (dhtFailCount <= 3 || dhtFailCount % 10 == 0) {
+                        Serial.printf("[DHT22] Read failed (#%d) — check wiring / pull-up resistor on GPIO%d\n",
+                                      dhtFailCount, DHT22_PIN);
+                    }
+                }
+            }
+        }
+
         // ── Update shared state ───────────────────────────────────────────
         if (g_state.take(200)) {
             // Skip first 2 cycles — ADC still settling after WiFi/ESP-NOW init
@@ -160,31 +190,55 @@ void App::sensorTaskFn(void* pvParams) {
             float v1c = (v1 < 1.0f) ? 0.0f : v1;
             float v2c = (v2 < 1.0f) ? 0.0f : v2;
 
-            // ── Voltage EMA filter — smooths ADC noise ─────────────────
+            // ── Voltage EMA filter — smooths ADC noise, snaps on step
+            // changes >1.5V (battery inserted/removed) ─────────────
             static float v1Ema = 0.0f, v2Ema = 0.0f;
             static bool  vEmaInit = false;
             if (!vEmaInit) { v1Ema = v1c; v2Ema = v2c; vEmaInit = true; }
             else {
-                v1Ema = VOLTAGE_EMA_ALPHA * v1c + (1.0f - VOLTAGE_EMA_ALPHA) * v1Ema;
-                v2Ema = VOLTAGE_EMA_ALPHA * v2c + (1.0f - VOLTAGE_EMA_ALPHA) * v2Ema;
+                if (fabsf(v1c - v1Ema) > 1.5f) v1Ema = v1c;
+                else v1Ema = VOLTAGE_EMA_ALPHA * v1c + (1.0f - VOLTAGE_EMA_ALPHA) * v1Ema;
+
+                if (fabsf(v2c - v2Ema) > 1.5f) v2Ema = v2c;
+                else v2Ema = VOLTAGE_EMA_ALPHA * v2c + (1.0f - VOLTAGE_EMA_ALPHA) * v2Ema;
+            }
+
+            // ── Current EMA filter — smooths ACS712+ADC noise ────────
+            // Same approach as voltage: low-pass filter to reject the
+            // ±0.5 A of ADC/WiFi/EMI noise that buries the real signal.
+            static float i1Ema = 0.0f, i2Ema = 0.0f;
+            if (!vEmaInit) { i1Ema = i1; i2Ema = i2; }
+            else {
+                i1Ema = CURRENT_EMA_ALPHA * i1 + (1.0f - CURRENT_EMA_ALPHA) * i1Ema;
+                i2Ema = CURRENT_EMA_ALPHA * i2 + (1.0f - CURRENT_EMA_ALPHA) * i2Ema;
             }
 
             // Continuous ACS712 zero-drift compensation when MOSFET is OFF
-            if (!g_state.mosfetOn[0]) g_app.currentSensor1().driftCompensate(i1);
-            if (!g_state.mosfetOn[1]) g_app.currentSensor2().driftCompensate(i2);
+            // Use EMA-filtered current so drift tracks the smoothed signal,
+            // not raw ADC noise.
+            if (!g_state.mosfetOn[0]) g_app.currentSensor1().driftCompensate(i1Ema);
+            if (!g_state.mosfetOn[1]) g_app.currentSensor2().driftCompensate(i2Ema);
 
             // ── Current deadband: clamp idle noise to exactly 0 ─────────
-            float i1d = i1;
-            float i2d = i2;
+            float i1d = i1Ema;
+            float i2d = i2Ema;
             if (!g_state.mosfetOn[0] && i1d > -CURRENT_DEADBAND_A && i1d < CURRENT_DEADBAND_A) i1d = 0.0f;
             if (!g_state.mosfetOn[1] && i2d > -CURRENT_DEADBAND_A && i2d < CURRENT_DEADBAND_A) i2d = 0.0f;
+
+            // ── Normalize: flip negative to positive ──────────────────
+            //   ACS712 zero-point may drift, making real charging current
+            //   appear negative.  abs() recovers the magnitude so the
+            //   display and coulomb counter always see a positive value.
+            i1d = fabsf(i1d);
+            i2d = fabsf(i2d);
 
             // ── Coulomb counting & SoC per battery ─────────────────────
             const float dtHours = READ_INTERVAL_MS / 3600000.0f;  // 1s → hours
 
             for (int b = 0; b < 2; b++) {
                 float volt = (b == 0) ? v1Ema : v2Ema;
-                float curr = (b == 0) ? i1   : i2;   // raw current for coulomb counting
+                float curr = (b == 0) ? i1Ema : i2Ema;  // EMA-filtered for coulomb counting
+                curr = fabsf(curr);                       // normalize polarity
 
                 if (volt < 1.0f) {
                     // No battery — reset coulomb accumulator
@@ -220,13 +274,19 @@ void App::sensorTaskFn(void* pvParams) {
                 g_state.prevMosfetOn[b] = g_state.mosfetOn[b];
             }
 
+            // Apply scale factor to compensate ACS712-30A low sensitivity
+            i1d *= CURRENT_SCALE_FACTOR;
+            i2d *= CURRENT_SCALE_FACTOR;
+
+            // Only report current when MOSFET is actually ON — otherwise
+            // show 0.00A (noise has no meaning when charger is off).
             g_state.batteryData[0].batteryVoltageV  = v1Ema;
-            g_state.batteryData[0].chargeCurrentA   = i1d;
-            g_state.batteryData[0].chargePowerW     = v1Ema * i1d;
+            g_state.batteryData[0].chargeCurrentA   = g_state.mosfetOn[0] ? i1d : 0.0f;
+            g_state.batteryData[0].chargePowerW     = v1Ema * (g_state.mosfetOn[0] ? i1d : 0.0f);
 
             g_state.batteryData[1].batteryVoltageV  = v2Ema;
-            g_state.batteryData[1].chargeCurrentA   = i2d;
-            g_state.batteryData[1].chargePowerW     = v2Ema * i2d;
+            g_state.batteryData[1].chargeCurrentA   = g_state.mosfetOn[1] ? i2d : 0.0f;
+            g_state.batteryData[1].chargePowerW     = v2Ema * (g_state.mosfetOn[1] ? i2d : 0.0f);
 
             g_state.give();
         }
@@ -253,8 +313,8 @@ void App::chargeCtrlTaskFn(void* pvParams) {
             uint8_t padIdx = batt;  // batt0→padIdx0 (entrance spot), batt1→padIdx1 (exit spot)
 
             // Read snapshot
-            float voltage, current;
-            bool carPresent, padDown;
+            float voltage, current, envTemp, envHum;
+            bool carPresent, padDown, envSafe;
             ChargeFsmState currentFsm;
             uint32_t lastStatusMs;
 
@@ -265,6 +325,9 @@ void App::chargeCtrlTaskFn(void* pvParams) {
             carPresent  = g_state.padCarPresent[padIdx];
             padDown     = g_state.padFullyDown[padIdx];
             currentFsm  = g_state.chargeState[batt];
+            envTemp     = g_state.envTemperature;
+            envHum      = g_state.envHumidity;
+            envSafe     = (envTemp < ENV_TEMP_MAX_C) && (envHum < ENV_HUMIDITY_MAX_PCT);
 
             // ESP-NOW watchdog check
             if (padIdx == 0)
@@ -280,22 +343,28 @@ void App::chargeCtrlTaskFn(void* pvParams) {
 
             switch (currentFsm) {
             case ChargeFsmState::CHARGE_IDLE:
-                if (carPresent) {
+                if (carPresent && envSafe) {
                     nextState = ChargeFsmState::CHARGE_WAITING_PAD;
                 }
                 break;
 
             case ChargeFsmState::CHARGE_WAITING_PAD:
-                if (!carPresent) {
-                    nextState = ChargeFsmState::CHARGE_IDLE;  // car left
+                if (!carPresent || !envSafe) {
+                    nextState = ChargeFsmState::CHARGE_IDLE;  // car left or env unsafe
                 } else if (padDown) {
                     nextState = ChargeFsmState::CHARGE_ACTIVE;
                 }
                 break;
 
             case ChargeFsmState::CHARGE_ACTIVE:
-                // Fault checks first
-                if (voltage > CHARGE_OVER_VOLTAGE || current > CHARGE_OVER_CURRENT) {
+                // Environment safety — highest priority
+                if (!envSafe) {
+                    nextState = ChargeFsmState::CHARGE_IDLE;
+                    Serial.printf("[Charge] Batt%d: ENV STOP — temp=%.1fC hum=%.0f%%\n",
+                                  batt + 1, envTemp, envHum);
+                }
+                // Fault checks
+                else if (voltage > CHARGE_OVER_VOLTAGE || current > CHARGE_OVER_CURRENT) {
                     nextState = ChargeFsmState::CHARGE_FAULT;
                 }
                 // Charge complete? (CC/CV termination)
@@ -341,12 +410,23 @@ void App::chargeCtrlTaskFn(void* pvParams) {
             // ── State transition logging ──────────────────────────────────
             if (nextState != currentFsm) {
                 const char* stateNames[] = {"IDLE", "WAITING_PAD", "ACTIVE", "COMPLETE", "FAULT"};
-                Serial.printf("[Charge] Batt%d: %s → %s\n",
-                              batt + 1, stateNames[(int)currentFsm], stateNames[(int)nextState]);
+                Serial.printf("[Charge] Batt%d: %s → %s (car=%d padDown=%d volt=%.2f)\n",
+                              batt + 1, stateNames[(int)currentFsm], stateNames[(int)nextState],
+                              carPresent, padDown, voltage);
                 if (commLost) {
                     Serial.printf("[Charge] Batt%d: ESP-NOW watchdog — comm lost!\n", batt + 1);
                 }
                 localState[batt] = nextState;
+            }
+
+            // Periodic status every 10s so we can see why MOSFET won't start
+            static uint8_t diagCounter = 0;
+            if (++diagCounter >= 20) {
+                diagCounter = 0;
+                const char* stateNames[] = {"IDLE", "WAITING_PAD", "ACTIVE", "COMPLETE", "FAULT"};
+                Serial.printf("[Diag] Batt%d: %s | car=%d padDown=%d volt=%.2f curr=%.3f commLost=%d\n",
+                              batt + 1, stateNames[(int)nextState],
+                              carPresent, padDown, voltage, current, commLost);
             }
 
             g_state.chargeState[batt] = nextState;
@@ -374,62 +454,63 @@ void App::chargeCtrlTaskFn(void* pvParams) {
 }
 
 // ============================================================================
-//  espnowTaskFn — receive parking status from entrance/exit
+//  MQTT callbacks — receive spot status + car count from entrance/exit
 // ============================================================================
-void App::espnowTaskFn(void* pvParams) {
-    Serial.println(F("[espnowTask] Started on Core 1"));
 
-    while (!g_espnow.begin()) {
-        Serial.println(F("[espnowTask] ESP-NOW init retry in 2s..."));
-        vTaskDelay(pdMS_TO_TICKS(2000));
+static void onSpotStatus(const char* payload, uint8_t idx) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    if (g_state.take(100)) {
+        g_state.padCarPresent[idx] = doc["occupied"] | false;
+        g_state.padFullyDown[idx]  = doc["padFullyDown"] | false;
+        g_state.padPosition[idx]   = doc["padPosition"] | 0;
+        if (idx == 0) g_state.lastEntranceStatusMs = millis();
+        else          g_state.lastExitStatusMs     = millis();
+        Serial.printf("[MQTT] Spot%d: car=%d down=%d pos=%d\n",
+                      idx + 1, g_state.padCarPresent[idx],
+                      g_state.padFullyDown[idx], g_state.padPosition[idx]);
+        g_state.give();
     }
+}
 
-    for (;;) {
-        int processed = g_espnow.processReceivedMessages();
-        if (processed == 0) {
-            // Block until a message arrives (or timeout to check health)
-            ESPNOWManager::RxMessage rx;
-            if (xQueueReceive(g_espnow.getRxQueue(), &rx, pdMS_TO_TICKS(500)) == pdTRUE) {
-                // Re-queue it — processReceivedMessages handles draining
-                xQueueSendToFront(g_espnow.getRxQueue(), &rx, 0);
-            }
+// Single dispatch callback — routes by topic string
+static void onMqttDispatch(const char* topic, const char* payload) {
+    if (strstr(topic, "car-count")) {
+        int16_t count = atoi(payload);
+        if (g_state.take(100)) {
+            g_state.carCount = count;
+            Serial.printf("[MQTT] Car count: %d\n", count);
+            g_state.give();
         }
-        // Yield briefly
-        vTaskDelay(pdMS_TO_TICKS(5));
+    } else if (strstr(topic, "spot/1/status")) {
+        onSpotStatus(payload, 0);
+    } else if (strstr(topic, "spot/2/status")) {
+        onSpotStatus(payload, 1);
     }
 }
 
 // ============================================================================
-//  displayTaskFn — serial print formatted table every 2 seconds
+//  displayTaskFn — compact status line every 2 seconds
 // ============================================================================
 void App::displayTaskFn(void* pvParams) {
     TickType_t lastWakeTime = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(2000);
 
-    Serial.println(F("[displayTask] Started on Core 1"));
-
-    // ── Print header once ─────────────────────────────────────────────────
-    Serial.println(F("┌───────┬───────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐"));
-    Serial.println(F("│  Time │  Batt │ Voltage  │ Current  │  Power   │   SoC    │  State   │ Pad Car  │ Pad Down │"));
-    Serial.println(F("│  (s)  │       │   (V)    │   (A)    │   (W)    │   (%)    │          │          │          │"));
-    Serial.println(F("├───────┼───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤"));
-
-    uint8_t rowCount = 0;
+    Serial.println(F("[display] Compact status — V / A / SoC / State / Cars"));
 
     for (;;) {
         SensorData d[2];
-        ChargeFsmState fs[2];
-        bool mosfet[2], carPres[2], padDown[2];
+        bool mosfet[2];
         int16_t count;
         uint32_t elapsed;
+        float envTemp = 0.0f, envHum = 0.0f;
 
         if (g_state.take(200)) {
-            memcpy(d,    g_state.batteryData, sizeof(d));
-            memcpy(fs,   g_state.chargeState, sizeof(fs));
-            memcpy(mosfet,    g_state.mosfetOn,       sizeof(mosfet));
-            memcpy(carPres,   g_state.padCarPresent,   sizeof(carPres));
-            memcpy(padDown,   g_state.padFullyDown,    sizeof(padDown));
+            memcpy(d,      g_state.batteryData, sizeof(d));
+            memcpy(mosfet, g_state.mosfetOn,    sizeof(mosfet));
             count   = g_state.carCount;
+            envTemp = g_state.envTemperature;
+            envHum  = g_state.envHumidity;
             elapsed = xTaskGetTickCount() * portTICK_PERIOD_MS / 1000;
             g_state.give();
         } else {
@@ -437,38 +518,80 @@ void App::displayTaskFn(void* pvParams) {
             continue;
         }
 
-        // Reprint header every 20 rows
-        if (rowCount > 0 && rowCount % 20 == 0) {
-            Serial.println();
-            Serial.println(F("├───────┼───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤"));
+        // Single printf — atomic, no interleaving with other tasks
+        Serial.printf("[%3us] B1 %5.2fV %+6.2fA %4.0f%% %s | B2 %5.2fV %+6.2fA %4.0f%% %s | Cars:%d | %.1fC %.0f%%\n",
+            elapsed,
+            d[0].batteryVoltageV, d[0].chargeCurrentA, d[0].stateOfChargePct,
+            mosfet[0] ? "CHG" : "IDLE",
+            d[1].batteryVoltageV, d[1].chargeCurrentA, d[1].stateOfChargePct,
+            mosfet[1] ? "CHG" : "IDLE",
+            count,
+            envTemp, envHum);
+
+        vTaskDelayUntil(&lastWakeTime, period);
+    }
+}
+
+// ============================================================================
+//  telemetryTaskFn — publish status JSON to MQTT every 5 seconds
+// ============================================================================
+void App::telemetryTaskFn(void* pvParams) {
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(5000);
+
+    Serial.println(F("[telemetry] Started on Core 1"));
+
+    g_wifiMqtt.begin();
+    g_wifiMqtt.setCallback(onMqttDispatch);
+    g_wifiMqtt.subscribe("smart-parking/spot/1/status");
+    g_wifiMqtt.subscribe("smart-parking/spot/2/status");
+    g_wifiMqtt.subscribe("smart-parking/car-count");
+    Serial.println(F("[telemetry] WiFi+MQTT ready (publish + subscribe)"));
+
+    uint32_t failCount = 0;
+
+    for (;;) {
+        JsonDocument doc;
+
+        if (g_state.take(200)) {
+            doc["carCount"]    = g_state.carCount;
+            doc["temperature"] = g_state.envTemperature;
+            doc["humidity"]    = g_state.envHumidity;
+            doc["timestamp"]   = "2026-01-01T00:00:00Z";
+
+            for (int s = 0; s < 2; s++) {
+                const char* key = (s == 0) ? "spot1" : "spot2";
+                doc[key]["occupied"]       = g_state.padCarPresent[s];
+                doc[key]["actuator"]       = g_state.padFullyDown[s] ? "lowered" : "raised";
+                doc[key]["voltage"]        = g_state.batteryData[s].batteryVoltageV;
+                doc[key]["current"]        = g_state.batteryData[s].chargeCurrentA;
+                doc[key]["batteryPercent"] = static_cast<int>(g_state.batteryData[s].stateOfChargePct);
+                doc[key]["charging"]       = g_state.mosfetOn[s] ? "ENABLED" : "DISABLED";
+            }
+
+            g_state.give();
         }
 
-        const char* stateNames[] = {"IDLE", "WAIT_PAD", "ACTIVE", "DONE", "FAULT"};
-
-        for (int b = 0; b < 2; b++) {
-            const char* stateStr = stateNames[(int)fs[b]];
-            if (mosfet[b]) stateStr = "CHARGING";  // override for active
-
-            Serial.printf("│ %5u │ %5s │ %7.3f V │ %7.3f A │ %7.3f W │ %6.1f %% │ %-8s │    %c     │    %c     │\n",
-                          elapsed,
-                          d[b].label,
-                          d[b].batteryVoltageV,
-                          d[b].chargeCurrentA,
-                          d[b].chargePowerW,
-                          d[b].stateOfChargePct,
-                          stateStr,
-                          carPres[b] ? 'Y' : 'N',
-                          padDown[b] ? 'Y' : 'N');
+        if (g_wifiMqtt.ensureConnected()) {
+            char buffer[512];
+            size_t len = serializeJson(doc, buffer, sizeof(buffer));
+            if (len > 0 && len < sizeof(buffer)) {
+                if (g_wifiMqtt.publishStatus(buffer)) {
+                    failCount = 0;
+                    // Success — silent (too noisy every 5s)
+                } else {
+                    failCount++;
+                    if (failCount <= 3 || failCount % 10 == 0) {
+                        Serial.printf("[telemetry] Publish FAILED (#%u)\n", failCount);
+                    }
+                }
+            }
+        } else {
+            failCount++;
+            if (failCount <= 3 || failCount % 10 == 0) {
+                Serial.printf("[telemetry] MQTT disconnected (#%u)\n", failCount);
+            }
         }
-
-        // ── Car count separator ───────────────────────────────────────────
-        Serial.printf("│ %5s │ %5s │ %7s   │ %7s   │ %7s   │ %6s   │ %-8s │ Cars in  │ parking: │\n",
-                      "", "", "", "", "", "", "");
-        Serial.printf("│ %5s │ %5s │ %7s   │ %7s   │ %7s   │ %5d   │ %-8s │ parking  │  (net)   │\n",
-                      "", "", "", "", "", count, "");
-
-        Serial.println(F("├───────┼───────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤"));
-        rowCount++;
 
         vTaskDelayUntil(&lastWakeTime, period);
     }

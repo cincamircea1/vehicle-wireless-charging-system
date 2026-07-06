@@ -4,7 +4,7 @@
 #include "../config/config.h"
 #include "../drivers/stepper/StepperMotor.h"
 #include "../drivers/sensors/HCSR04.h"
-#include "../drivers/communication/ESPNOWManager.h"
+#include "../drivers/communication/WifiMqttManager.h"
 #include "SharedState.h"
 
 // ============================================================================
@@ -14,7 +14,7 @@
 //    sensorTask   (Core 0, 200ms):  Poll both HC-SR04 sensors
 //    gateTask     (Core 0, 2ms):    Gate barrier FSM, non-blocking stepper
 //    padTask      (Core 0, 2ms):    Charging pad lift, non-blocking stepper
-//    espnowTask   (Core 1, event):  ESP-NOW send/receive
+//    mqttTask      (Core 1, 5s):     MQTT status publish + car count sync
 // ============================================================================
 
 class App {
@@ -25,7 +25,7 @@ public:
     static void sensorTaskFn(void* pvParams);
     static void gateTaskFn(void* pvParams);
     static void padTaskFn(void* pvParams);
-    static void espnowTaskFn(void* pvParams);
+    static void mqttTaskFn(void* pvParams);
 
     // ── Hardware accessors ────────────────────────────────────────────────
     StepperMotor& stepper()    { return _stepper; }
@@ -46,4 +46,4 @@ private:
 // ── Global instances (defined in App.cpp) ────────────────────────────────────
 extern App           g_app;
 extern SharedState   g_state;
-extern ESPNOWManager g_espnow;
+extern WifiMqttManager g_wifiMqtt;

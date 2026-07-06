@@ -39,9 +39,30 @@ bool ESPNOWManager::begin() {
 
     // ── Init WiFi in Station mode ────────────────────────────────────────
     WiFi.mode(WIFI_STA);
-    WiFi.disconnect();  // we don't connect to any AP
-    esp_wifi_set_max_tx_power(34);  // ~8.5dBm — plenty for 25cm, saves ~35mA vs default 78
+    WiFi.disconnect();
     delay(100);
+
+    // Scan for the AP to lock ESP-NOW to the same channel before MQTT WiFi connects
+    Serial.printf("[ESP-NOW] Scanning for AP '%s' to sync channel...\n", WIFI_SSID);
+    int apChannel = -1;
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n; i++) {
+        if (WiFi.SSID(i) == WIFI_SSID) {
+            apChannel = WiFi.channel(i);
+            break;
+        }
+    }
+    WiFi.scanDelete();
+
+    if (apChannel > 0) {
+        esp_wifi_set_channel(apChannel, WIFI_SECOND_CHAN_NONE);
+        Serial.printf("[ESP-NOW] Synced to AP channel %d\n", apChannel);
+    } else {
+        Serial.println("[ESP-NOW] WARNING: AP not found — using default channel");
+    }
+
+    esp_wifi_set_max_tx_power(34);  // ~8.5dBm — plenty for 25cm, saves ~35mA vs default 78
+    delay(50);
     Serial.print("[ESP-NOW] WiFi STA MAC: ");
     Serial.println(WiFi.macAddress());
 

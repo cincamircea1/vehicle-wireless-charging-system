@@ -49,5 +49,7 @@ void ACS712::driftCompensate(float measuredCurrent) {
     // correction = measuredCurrent * sensitivity = Vout - _zeroCurrentV
     // Apply 50% of the correction per call (EMA with α=0.5) for fast convergence.
     const float correction = measuredCurrent * _sensitivity;
-    _zeroCurrentV += correction * 0.5f;
+    // Slow EMA (α=0.02) — tracks genuine thermal drift (~minutes)
+    // without chasing per-sample ADC noise.
+    _zeroCurrentV += correction * 0.02f;
 }

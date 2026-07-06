@@ -1,0 +1,25 @@
+# ── .NET Backend ──────────────────────────────────
+**/bin/
+**/obj/
+*.user
+*.suo
+*.DotSettings.user
+*.csproj.user
+.vs/
+*.swp
+*.sln.docstates
+
+# ASP.NET Core appsettings (keep template, ignore local overrides)
+appsettings.*.json
+!appsettings.json
+!appsettings.Example.json
+
+# ── Vite / React Frontend ────────────────────────
+dist/
+*.tsbuildinfo
+*.local
+
+# ── Misc ─────────────────────────────────────────
+*.log
+.DS_Store
+Thumbs.db

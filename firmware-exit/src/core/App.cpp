@@ -1,11 +1,12 @@
 #include "App.h"
+#include <ArduinoJson.h>
 
 // ============================================================================
 //  Global instances (declared extern in headers)
 // ============================================================================
-SharedState   g_state;
-ESPNOWManager g_espnow;
-App           g_app;
+SharedState      g_state;
+WifiMqttManager  g_wifiMqtt;
+App              g_app;
 
 // ============================================================================
 //  App::begin — one-time hardware + shared state initialisation
@@ -56,10 +57,8 @@ void App::begin() {
     Serial.println(F("[Exit] Hardware initialised."));
     Serial.println(F("[Exit] Gate IDLE — Pad UP — Waiting..."));
 
-    // ── Initialise ESP-NOW ───────────────────────────────────────────────
-    if (!g_espnow.begin()) {
-        Serial.println(F("[Exit] WARNING: ESP-NOW init failed — will retry in espnowTask"));
-    }
+    // ── MQTT init handled by mqttTaskFn (Core 1) ──────────────────────
+    Serial.println(F("[Exit] MQTT will connect in mqttTask..."));
 }
 
 // ============================================================================
@@ -287,55 +286,60 @@ void App::padTaskFn(void* pvParams) {
 }
 
 // ============================================================================
-//  espnowTaskFn — ESP-NOW communication handler
 // ============================================================================
-void App::espnowTaskFn(void* pvParams) {
-    Serial.println(F("[espnowTask] Started on Core 1"));
+//  mqttTaskFn — MQTT spot status publish + car count sync (replaces ESP-NOW)
+// ============================================================================
 
-    while (!g_espnow.begin()) {
-        Serial.println(F("[espnowTask] ESP-NOW init retry in 2s..."));
-        vTaskDelay(pdMS_TO_TICKS(2000));
+static void onCarCountMqtt(const char* topic, const char* payload) {
+    int16_t count = atoi(payload);
+    if (g_state.take(100)) {
+        g_state.carCount = count;
+        Serial.printf("[MQTT] Car count sync: %d\n", count);
+        g_state.give();
     }
+}
 
-    TickType_t lastStatusWakeTime = xTaskGetTickCount();
-    const TickType_t statusPeriod = pdMS_TO_TICKS(500);
+void App::mqttTaskFn(void* pvParams) {
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(5000);
+
+    Serial.println(F("[mqttTask] Started on Core 1"));
+
+    g_wifiMqtt.begin();
+    g_wifiMqtt.subscribe(MQTT_TOPIC_CAR_COUNT, onCarCountMqtt);
+    Serial.println(F("[mqttTask] WiFi+MQTT ready"));
 
     for (;;) {
-        int processed = g_espnow.processReceivedMessages();
-        if (processed > 0) vTaskDelay(pdMS_TO_TICKS(10));
-
-        // ── Check if car count changed (car just passed gate) ─────────────
-        bool sendCarPassed = false;
-        int16_t currentCount = 0;
-        if (g_state.take(100)) {
-            sendCarPassed = g_state.carCountChanged;
-            currentCount  = g_state.carCount;
-            if (sendCarPassed) g_state.carCountChanged = false;
-            g_state.give();
-        }
-
-        if (sendCarPassed) {
-            g_espnow.sendCarPassed(CarDirection::DIR_OUT, currentCount);
-        }
-
-        // ── Periodic status report to charge ──────────────────────────────
-        if (xTaskGetTickCount() - lastStatusWakeTime >= statusPeriod) {
-            lastStatusWakeTime = xTaskGetTickCount();
-
-            StatusPayload status;
+        if (g_wifiMqtt.ensureConnected()) {
+            // ── Publish car count if changed (gate just closed) ─────────
+            bool sendCount = false;
+            int16_t currentCount = 0;
             if (g_state.take(100)) {
-                status.padId        = 1;  // exit = padId 1
-                status.carPresent   = g_state.carPresent ? 1 : 0;
-                status.padPosition  = g_state.padPosition;
-                status.padFullyDown = g_state.padFullyDown ? 1 : 0;
-                status.carCount     = g_state.carCount;
-                g_state.lastStatusSentMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                sendCount = g_state.carCountChanged;
+                currentCount = g_state.carCount;
+                if (sendCount) g_state.carCountChanged = false;
                 g_state.give();
             }
+            if (sendCount) {
+                g_wifiMqtt.publishCarCount(currentCount);
+                Serial.printf("[MQTT] Published car count: %d\n", currentCount);
+            }
 
-            g_espnow.sendStatus(status);
+            // ── Build & publish spot status JSON ────────────────────────
+            JsonDocument doc;
+            if (g_state.take(100)) {
+                doc["padId"]        = 1;
+                doc["occupied"]     = g_state.carPresent;
+                doc["actuator"]     = g_state.padFullyDown ? "lowered" : "raised";
+                doc["padPosition"]  = g_state.padPosition;
+                doc["padFullyDown"] = g_state.padFullyDown;
+                doc["carCount"]     = g_state.carCount;
+                g_state.give();
+            }
+            char buf[256];
+            serializeJson(doc, buf, sizeof(buf));
+            g_wifiMqtt.publishStatus(buf);
         }
-
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelayUntil(&lastWakeTime, period);
     }
 }

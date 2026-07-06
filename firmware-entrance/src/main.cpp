@@ -7,22 +7,22 @@
 //  firmware-entrance — FreeRTOS Entry Point
 //
 //  Global instances (declared extern in App.cpp):
-//    g_state   — mutex-protected shared state
-//    g_espnow  — ESP-NOW communication manager
-//    g_app     — hardware drivers
+//    g_state    — mutex-protected shared state
+//    g_wifiMqtt — WiFi + MQTT communication manager
+//    g_app      — hardware drivers
 // ============================================================================
 
 // ── Task stack sizes (words, not bytes) ─────────────────────────────────────
 #define STACK_SENSOR   2048
 #define STACK_GATE     2048
 #define STACK_PAD      2048
-#define STACK_ESPNOW   4096   // ESP-NOW needs more stack for WiFi callbacks
+#define STACK_MQTT     5120   // MQTT+TLS needs extra stack
 
 // ── Task priorities (higher number = higher priority) ────────────────────────
 #define PRIO_SENSOR    2
 #define PRIO_GATE      3      // gate must keep accurate step timing
 #define PRIO_PAD       2
-#define PRIO_ESPNOW    1
+#define PRIO_MQTT      1
 
 void setup() {
     // ── Init application (hardware + shared state) ────────────────────────
@@ -37,9 +37,9 @@ void setup() {
     xTaskCreatePinnedToCore(
         App::padTaskFn,    "pad",    STACK_PAD,    nullptr, PRIO_PAD,    nullptr, 0);
 
-    // Core 1: networking (ESP-NOW uses WiFi subsystem which runs on Core 1)
+    // Core 1: networking (MQTT over TLS)
     xTaskCreatePinnedToCore(
-        App::espnowTaskFn, "espnow", STACK_ESPNOW, nullptr, PRIO_ESPNOW, nullptr, 1);
+        App::mqttTaskFn, "mqtt", STACK_MQTT, nullptr, PRIO_MQTT, nullptr, 1);
 
     Serial.println(F("[main] All tasks created. FreeRTOS scheduler running."));
 

@@ -53,6 +53,10 @@ struct SharedState {
     uint32_t lastEntranceStatusMs;
     uint32_t lastExitStatusMs;
 
+    // ── Environment (DHT22) ───────────────────────────────────────────────
+    float    envTemperature;      // °C
+    float    envHumidity;         // % RH
+
     // ── Convenience helpers ───────────────────────────────────────────────
     bool take(uint32_t timeoutMs = 100) {
         return xSemaphoreTake(mutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;

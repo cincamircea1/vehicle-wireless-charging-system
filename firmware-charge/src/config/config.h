@@ -47,6 +47,11 @@
 // ESP32 ADC1 channel: GPIO39/VN (ADC1_CH3) — input only.
 #define BATT2_ACS712_PIN          39
 
+// ─── DHT22 / AM2302 Temperature & Humidity Sensor ─────────────────────────
+// Single-wire data pin.  GPIO4 is free and adjacent to GPIO5.
+// Requires 10kΩ external pull-up to 3.3V for reliable readings.
+#define DHT22_PIN                 4
+
 // ─── Sensor Calibration (shared by both batteries) ────────────────────────
 // Voltage-divider ratio of the sensor module.
 // For the common 0-25V module: (R1 + R2) / R2 = (30000 + 7500) / 7500 = 5.0
@@ -73,4 +78,4 @@
 #define READ_INTERVAL_MS    1000
 
 // Number of ADC samples to average per reading (reduces noise).
-#define ADC_SAMPLES         100
+#define ADC_SAMPLES         200
